@@ -76,6 +76,59 @@ def _parse_sse(body: bytes):
     return msgs
 
 
+def _upload_image(b64):
+    """Upload a base64 JPEG to 0x0.st and return its public URL (or None)."""
+    import base64 as _b64
+    import os
+    try:
+        data = _b64.b64decode(b64)
+    except Exception:
+        return None
+    path = "/tmp/ios_mcp_shot.jpg"
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except Exception:
+        return None
+    try:
+        out = subprocess.run(
+            ["curl", "-s", "-k", "-m", "60", "-F", f"file=@{path}",
+             "-H", f"User-Agent: {UA}", "https://0x0.st"],
+            capture_output=True, text=True, timeout=70)
+        url = (out.stdout or "").strip()
+        if url.startswith("https://0x0.st/"):
+            return url
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+
+
+def _maybe_upload_images(result):
+    """Replace any image/* base64 content in an MCP result with a 0x0.st URL,
+    so the large payload never goes through the KV relay."""
+    try:
+        res = result.get("result") or {}
+        content = res.get("content") or []
+        changed = False
+        for item in content:
+            if isinstance(item, dict) and str(item.get("mimeType", "")).startswith("image/") and item.get("data"):
+                url = _upload_image(item["data"])
+                if url:
+                    item["data"] = ""
+                    item["image_url"] = url
+                    changed = True
+        if changed:
+            print("[shot] uploaded to image host", flush=True)
+    except Exception as e:
+        print(f"[shot] upload skipped: {e}", flush=True)
+    return result
+
+
 def poll():
     try:
         raw = _curl("GET", WORKER + "/poll")
@@ -126,11 +179,11 @@ def call_local_mcp(body):
         msgs = _parse_sse(raw)
         for m in msgs:
             if "result" in m or "error" in m:
-                return m
+                return _maybe_upload_images(m)
         return {"jsonrpc": "2.0", "id": body.get("id"),
                 "error": {"code": -32000, "message": f"no result in SSE: {raw[:300]!r}"}}
     try:
-        return json.loads(raw.decode("utf-8"))
+        return _maybe_upload_images(json.loads(raw.decode("utf-8")))
     except Exception:
         return {"jsonrpc": "2.0", "id": body.get("id"),
                 "error": {"code": -32000, "message": f"bad response: {raw[:300]!r}"}}
