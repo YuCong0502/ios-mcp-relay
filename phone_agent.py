@@ -99,8 +99,11 @@ def call_local_mcp(body):
         headers["Mcp-Session-Id"] = session_id
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(LOCAL_MCP, data=data, headers=headers, method="POST")
+    # Bypass any proxy env vars: localhost must go direct, otherwise the
+    # request is routed out to Cloudflare and comes back as a 400.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
             ctype = resp.headers.get("Content-Type", "")
             sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
             if sid:
