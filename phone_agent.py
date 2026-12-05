@@ -29,7 +29,9 @@ session_id = None
 
 def _http(method, url, payload=None, headers=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    hdrs = dict(headers or {})
+    # Browser UA: Cloudflare blocks bare Python-urllib clients on workers.dev.
+    hdrs = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"}
+    hdrs.update(headers or {})
     if data is not None:
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
