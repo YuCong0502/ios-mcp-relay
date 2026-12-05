@@ -23,7 +23,7 @@ import time
 import urllib.request
 import urllib.error
 
-WORKER = "https://ios-mcp-relay.torque0502.workers.dev"
+WORKER = "https://ios-mcp-relay-l8n1f32p-workspace-xb7e0p.cloady.io"
 RELAY_KEY = "L4tNts3OEZBTJXGAQ6fsUNPSW0dAEyIk"
 LOCAL_MCP = "http://127.0.0.1:8090/mcp"
 PROTOCOL_VERSION = "2025-11-25"
