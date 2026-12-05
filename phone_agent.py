@@ -14,9 +14,17 @@ in a NewTerm tab; leave the phone unlocked with the iOS MCP service ON.
 Stop with Ctrl-C.
 """
 import json
+import ssl
 import time
 import urllib.request
 import urllib.error
+
+# The phone sits behind a proxy that MITMs TLS for workers.dev (the cert
+# it presents does not match the hostname), so verification must be off
+# for the relay calls. Auth still comes from the RELAY_KEY header.
+_SSL_CTX = ssl.create_default_context()
+_SSL_CTX.check_hostname = False
+_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 WORKER = "https://ios-mcp-relay.torque0502.workers.dev"
 RELAY_KEY = "L4tNts3OEZBTJXGAQ6fsUNPSW0dAEyIk"
@@ -35,7 +43,7 @@ def _http(method, url, payload=None, headers=None):
     if data is not None:
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=30, context=_SSL_CTX) as resp:
         return resp.status, dict(resp.headers), resp.read()
 
 
