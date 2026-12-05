@@ -6,45 +6,46 @@ HTTPS; raw SSH/TCP is blocked by its proxy), forwards each MCP
 JSON-RPC request to the local ios-mcp server (127.0.0.1:8090), and
 posts the response back to the relay.
 
+Relay calls go through the phone's `curl` (not Python urllib):
+the proxy MITMs TLS for workers.dev and returns 421/cert errors to
+urllib, while curl negotiates it correctly. Local ios-mcp calls stay
+on urllib (plain HTTP, no TLS).
+
 Usage (in NewTerm on the phone):
     python3 phone_agent.py
 
-Requires: python3 + curl not needed (uses urllib). Keep this running
-in a NewTerm tab; leave the phone unlocked with the iOS MCP service ON.
-Stop with Ctrl-C.
+Keep this running in a NewTerm tab; leave the phone unlocked with
+the iOS MCP service ON. Stop with Ctrl-C.
 """
 import json
-import ssl
+import subprocess
 import time
 import urllib.request
 import urllib.error
-
-# The phone sits behind a proxy that MITMs TLS for workers.dev (the cert
-# it presents does not match the hostname), so verification must be off
-# for the relay calls. Auth still comes from the RELAY_KEY header.
-_SSL_CTX = ssl.create_default_context()
-_SSL_CTX.check_hostname = False
-_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 WORKER = "https://ios-mcp-relay.torque0502.workers.dev"
 RELAY_KEY = "L4tNts3OEZBTJXGAQ6fsUNPSW0dAEyIk"
 LOCAL_MCP = "http://127.0.0.1:8090/mcp"
 PROTOCOL_VERSION = "2025-11-25"
 POLL_INTERVAL = 1.0
+UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
 session_id = None
 
 
-def _http(method, url, payload=None, headers=None):
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    # Browser UA: Cloudflare blocks bare Python-urllib clients on workers.dev.
-    hdrs = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"}
-    hdrs.update(headers or {})
-    if data is not None:
-        hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=30, context=_SSL_CTX) as resp:
-        return resp.status, dict(resp.headers), resp.read()
+def _curl(method, url, payload=None):
+    """One HTTPS call to the relay via the phone's curl. Returns body str."""
+    cmd = ["curl", "-s", "-k", "-m", "30",
+           "-H", f"X-Relay-Key: {RELAY_KEY}",
+           "-H", f"User-Agent: {UA}"]
+    if payload is not None:
+        cmd += ["-X", "POST", "-H", "Content-Type: application/json",
+                "-d", json.dumps(payload, ensure_ascii=False)]
+    elif method != "GET":
+        cmd += ["-X", method]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    return out.stdout
 
 
 def _parse_sse(body: bytes):
@@ -70,9 +71,10 @@ def _parse_sse(body: bytes):
 
 def poll():
     try:
-        status, _, body = _http("GET", WORKER + "/poll",
-                                headers={"X-Relay-Key": RELAY_KEY})
-        data = json.loads(body.decode("utf-8"))
+        raw = _curl("GET", WORKER + "/poll")
+        if not raw.strip():
+            return None
+        data = json.loads(raw)
         return data.get("cmd")
     except Exception as e:
         print(f"[poll] {e}", flush=True)
@@ -81,9 +83,7 @@ def poll():
 
 def post_result(cmd_id, result):
     try:
-        _http("POST", WORKER + "/result",
-              payload={"id": cmd_id, "result": result},
-              headers={"X-Relay-Key": RELAY_KEY})
+        _curl("POST", WORKER + "/result", payload={"id": cmd_id, "result": result})
     except Exception as e:
         print(f"[result] {e}", flush=True)
 
@@ -112,7 +112,6 @@ def call_local_mcp(body):
     except Exception as e:
         return {"jsonrpc": "2.0", "id": body.get("id"),
                 "error": {"code": -32000, "message": f"local ios-mcp unreachable: {e}"}}
-    # Decode: plain JSON or SSE stream.
     if "text/event-stream" in ctype:
         msgs = _parse_sse(raw)
         for m in msgs:
