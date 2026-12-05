@@ -27,7 +27,7 @@ WORKER = "https://ios-mcp-relay.torque0502.workers.dev"
 RELAY_KEY = "L4tNts3OEZBTJXGAQ6fsUNPSW0dAEyIk"
 LOCAL_MCP = "http://127.0.0.1:8090/mcp"
 PROTOCOL_VERSION = "2025-11-25"
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = 0.3
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
 session_id = None
