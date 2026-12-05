@@ -1,1 +1,2 @@
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHI46AEWYg6xiju4SWHrfWaBtxDlc258+iROQZkXsdBC torque-relay-admin
+restrict,port-forwarding,permitlisten="localhost:18090" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL985RecogJkQ6tIaev8lc9rO7OCQ01WvN7OZoNtSRpm mobile@cong
