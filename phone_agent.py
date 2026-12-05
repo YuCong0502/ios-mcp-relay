@@ -56,16 +56,23 @@ def _parse_sse(body: bytes):
         if line.startswith("data:"):
             cur.append(line[5:].strip())
         elif line.strip() == "" and cur:
-            try:
-                msgs.append(json.loads("\n".join(cur)))
-            except json.JSONDecodeError:
-                pass
+            # A large payload (screenshot) may be split across data: lines;
+            # join without a separator (the split point is arbitrary, and a
+            # newline inside the JSON string would make it unparseable).
+            for sep in ("", "\n"):
+                try:
+                    msgs.append(json.loads(sep.join(cur)))
+                    break
+                except json.JSONDecodeError:
+                    continue
             cur = []
     if cur:
-        try:
-            msgs.append(json.loads("\n".join(cur)))
-        except json.JSONDecodeError:
-            pass
+        for sep in ("", "\n"):
+            try:
+                msgs.append(json.loads(sep.join(cur)))
+                break
+            except json.JSONDecodeError:
+                continue
     return msgs
 
 
