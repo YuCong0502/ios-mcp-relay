@@ -3,7 +3,8 @@
 # Port forwarding is the whole point of this box; shell access is
 # only for the admin key (the phone key is locked down in
 # authorized_keys with restrict,port-forwarding,permitlisten).
-Port 2222
+# Port 3000: Cloady exposes the container on 3000 (external 443).
+Port 3000
 ListenAddress 0.0.0.0
 Protocol 2
 HostKey /etc/ssh/ssh_host_ed25519_key
