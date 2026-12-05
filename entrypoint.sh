@@ -13,4 +13,4 @@ fi
 chown -R relay:relay /home/relay/.ssh
 chmod 700 /home/relay/.ssh
 chmod 600 /home/relay/.ssh/authorized_keys
-exec /usr/sbin/sshd -D -p 2222 -f /etc/ssh/sshd_config
+exec /usr/sbin/sshd -D -p ${PORT:-3000} -f /etc/ssh/sshd_config
