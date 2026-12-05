@@ -1,0 +1,16 @@
+# Cloady compose file for the ios-mcp SSH relay.
+#
+# Why a compose file: without one, Cloady serves the app as a website on
+# port 3000 (HTTPS, TLS terminated by Cloady) — plain SSH cannot get
+# through a TLS terminator. Publishing the SSH port as raw TCP makes
+# Cloady expose it on the app's IPv6 address (the hostname's AAAA
+# record), so the phone and Torque can SSH straight to it.
+#
+# External TCP 2222 -> container 3000 (sshd).
+# Connect with: ssh -p 2222 relay@ios-mcp-relay-l8n1f32p-workspace-xb7e0p.cloady.io
+# (resolves to the app's IPv6 address; both ends need IPv6).
+services:
+  relay:
+    build: .
+    ports:
+      - "2222:3000/tcp"
