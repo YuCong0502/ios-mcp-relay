@@ -202,8 +202,9 @@ def handle_batch(body):
     failure is captured in that call's entry, not fatal to the batch."""
     params = body.get("params") or {}
     calls = params.get("calls") or []
+    gap = params.get("gap", 0.5)
     try:
-        gap = float(params.get("gap") or 0.5)
+        gap = float(gap)
     except Exception:
         gap = 0.5
     results = []
