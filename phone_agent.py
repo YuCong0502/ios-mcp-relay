@@ -189,6 +189,36 @@ def call_local_mcp(body):
                 "error": {"code": -32000, "message": f"bad response: {raw[:300]!r}"}}
 
 
+def handle_batch(body):
+    """Execute a list of tools/call sequentially against local ios-mcp
+    (reusing the session) and return one combined result. A per-call
+    failure is captured in that call's entry, not fatal to the batch."""
+    params = body.get("params") or {}
+    calls = params.get("calls") or []
+    try:
+        gap = float(params.get("gap") or 0.5)
+    except Exception:
+        gap = 0.5
+    results = []
+    for i, c in enumerate(calls):
+        req = {"jsonrpc": "2.0", "id": f"batch-{i}", "method": "tools/call",
+               "params": {"name": c.get("tool"), "arguments": c.get("args") or {}}}
+        try:
+            resp = call_local_mcp(req)
+        except Exception as e:
+            resp = {"error": {"code": -32000, "message": str(e)}}
+        if isinstance(resp, dict) and "result" in resp:
+            results.append(resp["result"])
+        elif isinstance(resp, dict) and "error" in resp:
+            results.append({"error": resp["error"]})
+        else:
+            results.append({"error": {"code": -32000, "message": str(resp)}})
+        if gap and i < len(calls) - 1:
+            time.sleep(gap)
+    return {"jsonrpc": "2.0", "id": body.get("id"),
+            "result": {"results": results}}
+
+
 def main():
     print("ios-mcp phone agent running.", flush=True)
     print(f"relay: {WORKER}", flush=True)
@@ -200,7 +230,10 @@ def main():
             body = cmd.get("body") or {}
             method = body.get("method", "?")
             print(f"-> {method} (id {cid})", flush=True)
-            result = call_local_mcp(body)
+            if method == "batch":
+                result = handle_batch(body)
+            else:
+                result = call_local_mcp(body)
             post_result(cid, result)
             print(f"<- done (id {cid})", flush=True)
         time.sleep(POLL_INTERVAL)
