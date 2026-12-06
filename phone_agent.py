@@ -17,9 +17,15 @@ Usage (in NewTerm on the phone):
 Keep this running in a NewTerm tab; leave the phone unlocked with
 the iOS MCP service ON. Stop with Ctrl-C.
 """
+import base64
 import json
+import os
+import socket
+import ssl
+import struct
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -28,6 +34,7 @@ RELAY_KEY = "L4tNts3OEZBTJXGAQ6fsUNPSW0dAEyIk"
 LOCAL_MCP = "http://127.0.0.1:8090/mcp"
 PROTOCOL_VERSION = "2025-11-25"
 POLL_INTERVAL = 0.3
+WS_RETRY_SECONDS = 60
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
 session_id = None
@@ -219,23 +226,192 @@ def handle_batch(body):
             "result": {"results": results}}
 
 
+class WSClient:
+    """Minimal WebSocket client (pure stdlib) for the relay push channel.
+
+    The phone's proxy MITMs TLS for workers.dev, so the SSL context is
+    unverified (same as curl -k). If the connection fails, the agent
+    falls back to polling /poll. Server frames are unmasked; client
+    frames are masked, per RFC 6455.
+    """
+
+    def __init__(self, url):
+        p = urllib.parse.urlparse(url)
+        self.host = p.hostname
+        self.port = p.port or 443
+        self.path = p.path or "/ws"
+        self._buf = b""
+        raw = socket.create_connection((self.host, self.port), timeout=15)
+        ctx = ssl._create_unverified_context()
+        self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET {self.path} HTTP/1.1\r\nHost: {self.host}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"User-Agent: {UA}\r\nX-Relay-Key: {RELAY_KEY}\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        resp = self._read_until(b"\r\n\r\n", timeout=15)
+        if b"101" not in resp.split(b"\r\n")[0]:
+            raise RuntimeError(f"ws handshake failed: {resp[:200]!r}")
+
+    def _read_exact(self, n, timeout):
+        self.sock.settimeout(timeout)
+        while len(self._buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("ws closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _read_until(self, marker, timeout):
+        self.sock.settimeout(timeout)
+        while marker not in self._buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("ws closed")
+            self._buf += chunk
+        idx = self._buf.index(marker) + len(marker)
+        out, self._buf = self._buf[:idx], self._buf[idx:]
+        return out
+
+    def _send_frame(self, opcode, payload=b""):
+        data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+        header = bytearray([0x80 | opcode])
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send(self, text):
+        self._send_frame(0x1, text)
+
+    def recv(self, timeout=25):
+        """Return one complete text message (str), None if the server
+        closed, or raise socket.timeout on timeout."""
+        parts = []
+        while True:
+            hdr = self._read_exact(2, timeout)
+            fin = hdr[0] & 0x80
+            opcode = hdr[0] & 0x0F
+            ln = hdr[1] & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._read_exact(2, timeout))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._read_exact(8, timeout))[0]
+            mask = self._read_exact(4, timeout) if (hdr[1] & 0x80) else None
+            payload = self._read_exact(ln, timeout) if ln else b""
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 9:  # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 8:  # close
+                return None
+            if opcode in (0, 1, 2):  # continuation / text / binary
+                parts.append(payload)
+                if fin:
+                    return b"".join(parts).decode("utf-8", "replace")
+                continue
+            # Unknown opcode: ignore the frame.
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def execute_cmd(cmd, seen):
+    """Execute one relay command ({id, body}) against local ios-mcp.
+    Returns (cmd_id, result) or (None, None) if already executed."""
+    cid = cmd.get("id")
+    if not cid or cid in seen:
+        return None, None
+    seen.add(cid)
+    if len(seen) > 50:
+        # Trim in place (reassigning would not propagate to the caller).
+        for old in list(seen)[:-20]:
+            seen.discard(old)
+    body = cmd.get("body") or {}
+    method = body.get("method", "?")
+    print(f"-> {method} (id {cid})", flush=True)
+    if method == "batch":
+        result = handle_batch(body)
+    else:
+        result = call_local_mcp(body)
+    print(f"<- done (id {cid})", flush=True)
+    return cid, result
+
+
 def main():
     print("ios-mcp phone agent running.", flush=True)
     print(f"relay: {WORKER}", flush=True)
-    print("polling for commands... (Ctrl-C to stop)", flush=True)
+    print("WebSocket push preferred; /poll fallback. (Ctrl-C to stop)", flush=True)
+    ws = None
+    last_ws_try = 0.0
+    seen = set()
     while True:
+        if ws is None and time.time() - last_ws_try >= WS_RETRY_SECONDS:
+            last_ws_try = time.time()
+            try:
+                ws = WSClient(WORKER + "/ws")
+                print("[ws] connected", flush=True)
+            except Exception as e:
+                print(f"[ws] unavailable ({e}); polling", flush=True)
+                ws = False
+        if ws:
+            try:
+                msg = ws.recv(timeout=25)
+            except socket.timeout:
+                # No push for a while; safety poll in case one was missed.
+                cmd = poll()
+                if cmd:
+                    cid, result = execute_cmd(cmd, seen)
+                    if cid:
+                        post_result(cid, result)
+                continue
+            except Exception as e:
+                print(f"[ws] recv error: {e}; reconnecting", flush=True)
+                ws.close()
+                ws = None
+                continue
+            if msg is None:
+                print("[ws] closed by server; reconnecting", flush=True)
+                ws = None
+                continue
+            try:
+                data = json.loads(msg)
+            except Exception:
+                continue
+            if data.get("type") == "cmd" and data.get("cmd"):
+                cid, result = execute_cmd(data["cmd"], seen)
+                if cid:
+                    try:
+                        ws.send(json.dumps(
+                            {"type": "result", "id": cid, "result": result},
+                            ensure_ascii=False))
+                    except Exception as e:
+                        print(f"[ws] send failed ({e}); POST /result", flush=True)
+                        post_result(cid, result)
+            continue
+        # Polling fallback (WebSocket unavailable).
         cmd = poll()
         if cmd:
-            cid = cmd.get("id")
-            body = cmd.get("body") or {}
-            method = body.get("method", "?")
-            print(f"-> {method} (id {cid})", flush=True)
-            if method == "batch":
-                result = handle_batch(body)
-            else:
-                result = call_local_mcp(body)
-            post_result(cid, result)
-            print(f"<- done (id {cid})", flush=True)
+            cid, result = execute_cmd(cmd, seen)
+            if cid:
+                post_result(cid, result)
         time.sleep(POLL_INTERVAL)
 
 
