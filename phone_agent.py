@@ -20,10 +20,13 @@ the iOS MCP service ON. Stop with Ctrl-C.
 import base64
 import json
 import os
+import queue
+import select
 import socket
 import ssl
 import struct
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -35,9 +38,90 @@ LOCAL_MCP = "http://127.0.0.1:8090/mcp"
 PROTOCOL_VERSION = "2025-11-25"
 POLL_INTERVAL = 0.3
 WS_RETRY_SECONDS = 60
+SSE_STALL_SECONDS = 30  # restart the curl stream if no bytes for this long
+SSE_HEALTHY_SECONDS = 40  # stream counts as healthy if data arrived recently
+SSE_SAFETY_POLL_SECONDS = 60  # periodic /poll even when SSE is healthy
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
 session_id = None
+# SSE push channel state (filled by the reader thread).
+sse_queue = queue.Queue()
+_last_sse_data = 0.0
+_sse_lock = threading.Lock()
+
+
+def _note_sse_data():
+    global _last_sse_data
+    with _sse_lock:
+        _last_sse_data = time.time()
+
+
+def sse_healthy():
+    """True if the SSE stream delivered bytes recently (heartbeats arrive
+    every 15s, so 40s without data means the stream is stalled/dead)."""
+    with _sse_lock:
+        return _last_sse_data > 0 and (time.time() - _last_sse_data) < SSE_HEALTHY_SECONDS
+
+
+def _sse_reader():
+    """Keep a `curl -N` stream on /events open forever; parse `data:`
+    events and enqueue commands. Plain HTTP streaming, so it passes the
+    phone's MITM proxy where the WebSocket upgrade 421s. Restarts the
+    curl subprocess automatically if the stream stalls or dies."""
+    backoff = 2.0
+    while True:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["curl", "-N", "-s", "-k", "-f", "-m", "0",
+                 "-H", f"X-Relay-Key: {RELAY_KEY}",
+                 "-H", "Accept: text/event-stream",
+                 "-H", f"User-Agent: {UA}",
+                 WORKER + "/events"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0)
+            print("[sse] connected", flush=True)
+            buf = b""
+            while True:
+                r, _, _ = select.select([proc.stdout.fileno()], [], [],
+                                        SSE_STALL_SECONDS)
+                if not r:
+                    print("[sse] stalled, restarting", flush=True)
+                    break
+                # os.read (not buffered .read): returns what is available
+                # without blocking to fill the buffer.
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    print("[sse] stream closed, restarting", flush=True)
+                    break
+                _note_sse_data()
+                backoff = 2.0
+                buf += chunk
+                while b"\n\n" in buf:
+                    event, buf = buf.split(b"\n\n", 1)
+                    for line in event.decode("utf-8", "replace").splitlines():
+                        if line.startswith("data:"):
+                            try:
+                                msg = json.loads(line[5:].strip())
+                            except Exception:
+                                continue
+                            if (isinstance(msg, dict) and msg.get("type") == "cmd"
+                                    and msg.get("cmd")):
+                                sse_queue.put(msg["cmd"])
+        except Exception as e:
+            print(f"[sse] {e}", flush=True)
+        finally:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(30.0, backoff * 2)
 
 
 def _curl(method, url, payload=None):
@@ -366,11 +450,44 @@ def execute_cmd(cmd, seen):
 def main():
     print("ios-mcp phone agent running.", flush=True)
     print(f"relay: {WORKER}", flush=True)
-    print("WebSocket push preferred; /poll fallback. (Ctrl-C to stop)", flush=True)
+    print("SSE push preferred; WebSocket next; /poll fallback. (Ctrl-C to stop)", flush=True)
+    threading.Thread(target=_sse_reader, daemon=True).start()
     ws = None
     last_ws_try = 0.0
+    last_safety_poll = 0.0
     seen = set()
     while True:
+        # 1. SSE queue first (instant push, no poll delay).
+        try:
+            cmd = sse_queue.get_nowait()
+        except queue.Empty:
+            cmd = None
+        if cmd is not None:
+            cid, result = execute_cmd(cmd, seen)
+            if cid:
+                post_result(cid, result)
+            continue
+        # 2. SSE stream healthy: wait for the next push instead of polling.
+        if sse_healthy():
+            # Periodic safety poll in case an SSE event was missed.
+            if time.time() - last_safety_poll >= SSE_SAFETY_POLL_SECONDS:
+                last_safety_poll = time.time()
+                cmd = poll()
+                if cmd:
+                    cid, result = execute_cmd(cmd, seen)
+                    if cid:
+                        post_result(cid, result)
+                    continue
+            try:
+                cmd = sse_queue.get(timeout=1.0)
+            except queue.Empty:
+                cmd = None
+            if cmd is not None:
+                cid, result = execute_cmd(cmd, seen)
+                if cid:
+                    post_result(cid, result)
+            continue
+        # 3. SSE down: WebSocket (secondary push channel).
         if ws is None and time.time() - last_ws_try >= WS_RETRY_SECONDS:
             last_ws_try = time.time()
             try:
@@ -414,7 +531,7 @@ def main():
                         print(f"[ws] send failed ({e}); POST /result", flush=True)
                         post_result(cid, result)
             continue
-        # Polling fallback (WebSocket unavailable).
+        # 4. Neither SSE nor WS: polling fallback.
         cmd = poll()
         if cmd:
             cid, result = execute_cmd(cmd, seen)
