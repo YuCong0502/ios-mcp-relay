@@ -242,7 +242,13 @@ class WSClient:
         self.port = p.port or 443
         self.path = p.path or "/ws"
         self._buf = b""
-        raw = socket.create_connection((self.host, self.port), timeout=15)
+        # Force IPv4: the phone's DNS may return an IPv6 address that routes
+        # to a Cloudflare edge which 421s the WebSocket upgrade, while the
+        # IPv4 path (the one curl uses) reaches the Worker fine.
+        infos = socket.getaddrinfo(self.host, self.port,
+                                   socket.AF_INET, socket.SOCK_STREAM)
+        ip = infos[0][4][0]
+        raw = socket.create_connection((ip, self.port), timeout=15)
         ctx = ssl._create_unverified_context()
         self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -250,6 +256,7 @@ class WSClient:
             f"GET {self.path} HTTP/1.1\r\nHost: {self.host}\r\n"
             f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"Origin: https://{self.host}\r\n"
             f"User-Agent: {UA}\r\nX-Relay-Key: {RELAY_KEY}\r\n\r\n"
         )
         self.sock.sendall(req.encode())
